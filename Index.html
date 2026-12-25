@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en"><head><base target="_top"><meta name="viewport" content="width=device-width,initial-scale=1"><meta charset="utf-8">
+<style>
+*{box-sizing:border-box}body{margin:0;padding:24px;background:#eef2f6;color:#13283e;font:16px system-ui,sans-serif}main{max-width:480px;margin:24px auto;background:white;border:1px solid #d9e2ec;border-radius:20px;padding:24px}h1{font-size:25px;margin:8px 0}p{line-height:1.5;color:#526477}button{border:0;border-radius:12px;background:#075f57;color:white;font:600 16px system-ui;padding:15px;width:100%;margin-top:12px}button:disabled{opacity:.5}#state{background:#edf5f3;padding:12px;border-radius:10px;overflow-wrap:anywhere}small{color:#526477}
+</style></head><body><main><small>EXAM CELL</small><h1>Connect scanner</h1><p id="account">Checking authorization…</p><div id="state" role="status" aria-live="polite">Connecting…</div><button id="launch" disabled>Open mobile camera scanner</button><p>Keep this tab open. The camera scanner opens in a separate tab. Return here if the connection is lost.</p></main>
+<script>
+'use strict';
+const el=id=>document.getElementById(id);
+let cfg=null, child=null, nonce=null, origin=null, active=null;
+const status=s=>el('state').textContent=s;
+function send(message){
+  if(child && !child.closed) child.postMessage(Object.assign({channel:nonce},message),origin);
+}
+google.script.run.withSuccessHandler(c=>{
+  cfg=c; el('account').textContent=c.email; status('Ready to connect.'); el('launch').disabled=false;
+}).withFailureHandler(e=>status('Unable to connect: '+e.message)).getConfig();
+el('launch').onclick=()=>{
+  if(child&&!child.closed){child.focus();return;}
+  const url=new URL(cfg.scannerUrl); origin=url.origin;
+  nonce=crypto.randomUUID();
+  url.hash=new URLSearchParams({parent:location.origin,channel:nonce}).toString();
+  child=window.open(url.href,'_blank');
+  if(!child){status('Popup blocked. Allow popups and try again.');return;}
+  active=null; status('Scanner opened. Waiting for connection…');
+};
+window.addEventListener('message',event=>{
+  if(event.source!==child || event.origin!==origin || !event.data || event.data.channel!==nonce)return;
+  const m=event.data;
+  if(m.type==='hello'){send({type:'ready'});status('Scanner connected. Keep this tab open.');return;}
+  if(m.type!=='scan'||!m.payload||typeof m.payload.id!=='string')return;
+  const id=m.payload.id, channel=nonce, windowRef=child;
+  if(active){if(active===id)return;send({type:'result',id,error:'Previous request still pending. Retry.'});return;}
+  active=id; status('Saving scan…');
+  const complete=(result,error)=>{
+    if(channel!==nonce||windowRef!==child)return;
+    active=null;
+    send({type:'result',id,result,error});
+    status(error?'Save not confirmed. Retry from scanner.':result.status==='saved'?'Last scan saved.':'Duplicate blocked.');
+  };
+  google.script.run.withSuccessHandler(r=>complete(r,null)).withFailureHandler(e=>complete(null,e.message||'Save failed.')).saveScan(m.payload);
+});
+</script></body></html>

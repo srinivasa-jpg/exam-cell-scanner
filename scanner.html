@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>Exam Cell Scanner</title>
+<script src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f1f5f7;color:#10293a;font:16px system-ui,sans-serif}main{max-width:560px;margin:auto;padding:20px 16px 90px}header{display:flex;align-items:center;justify-content:space-between}h1{font-size:25px;margin:5px 0 12px}small{color:#536b7a}#connection{font-size:13px;border-radius:30px;padding:7px 12px;background:#dbe6ed;color:#243b50}section{background:white;border:1px solid #d8e4e9;border-radius:18px;padding:16px;margin:12px 0}#reader{overflow:hidden;border-radius:12px;background:#142a37;min-height:220px}#reader video{object-fit:cover}button,input{font:inherit;border:1px solid #cbd9dc;border-radius:11px;padding:13px}button{background:#086b5d;color:white;font-weight:650;border-color:#086b5d;cursor:pointer}button.secondary{background:#fff;color:#086b5d}button:disabled,input:disabled{opacity:.5;cursor:not-allowed}.buttons{display:flex;gap:8px;margin-top:12px}.buttons>*{flex:1}#state{font-weight:650;overflow-wrap:anywhere;padding:12px;border-radius:10px;background:#edf2f5}#state.saved{background:#d9f8e8;color:#06623e}#state.duplicate{background:#fff0ca;color:#8b5c00}#state.error{background:#fee2e2;color:#9d1e1e}p{line-height:1.45;color:#536b7a}label{display:block;font-weight:600;margin-bottom:8px}input{width:100%;min-width:0;background:#fff}#last{font:600 21px ui-monospace,monospace;overflow-wrap:anywhere}#retry{width:100%;margin-top:10px}#photo{margin-top:10px}#file{display:none}.counts{display:flex;gap:14px;justify-content:space-between}.counts div{flex:1}.counts strong{display:block;font-size:26px}
+</style></head><body><main>
+<header><small>EXAM CELL</small><span id="connection">Connecting</span></header><h1>Barcode scanner</h1>
+<section class="counts"><div><small>Saved this session</small><strong id="saved">0</strong></div><div><small>Duplicates</small><strong id="dupes">0</strong></div></section>
+<section><div id="reader"></div><div class="buttons"><button id="start" disabled>Start camera</button><button id="stop" class="secondary" disabled>Stop</button></div><button id="photo" class="secondary" disabled>Scan photo instead</button><input id="file" type="file" accept="image/*" capture="environment"><p>Center one barcode in view. Wait for the green confirmation before moving to the next booklet.</p></section>
+<section><div id="state" role="status" aria-live="polite">Open from the authorized Apps Script page.</div><p>Last scan</p><div id="last">—</div><small id="detail"></small><button id="retry" hidden>Retry unconfirmed scan</button></section>
+<section><form id="manual"><label for="manualCode">Manual barcode entry</label><div class="buttons"><input id="manualCode" type="text" maxlength="512" autocomplete="off" placeholder="e.g. 000123" disabled><button id="manualSave" disabled>Save</button></div></form></section>
+</main>
+<script>
+'use strict';
+const el=id=>document.getElementById(id);
+const args=new URLSearchParams(location.hash.slice(1));
+const parent=args.get('parent')||'', channel=args.get('channel')||'';
+let valid=false;
+try{const u=new URL(parent);valid=u.origin===parent&&u.protocol==='https:'&&(u.hostname==='script.google.com'||u.hostname.endsWith('.googleusercontent.com'))&&/^[a-z0-9-]{36}$/i.test(channel)&&!!window.opener;}catch(e){}
+history.replaceState(null,'',location.pathname+location.search);
+let connected=false, scanner=null, running=false, changing=false, pending=null, waiting=false, timer=null,lastCode=null,lastSeen=0,saved=0,dupes=0,audio=null;
+function message(text,kind=''){el('state').textContent=text;el('state').className=kind;}
+function update(){
+  const busy=!!pending||changing;
+  el('start').disabled=!connected||busy||running;
+  el('stop').disabled=!running||changing;
+  el('photo').disabled=!connected||busy||running;
+  el('manualCode').disabled=!connected||busy;
+  el('manualSave').disabled=!connected||busy;
+  el('retry').hidden=!pending||waiting;
+  el('connection').textContent=connected?'Connected':'Not connected';
+}
+function post(type,payload){window.opener.postMessage({channel,type,payload},parent);}
+function unlockAudio(){try{audio=audio||new (window.AudioContext||window.webkitAudioContext)();audio.resume().catch(()=>{});}catch(e){}}
+function beep(){try{if(!audio||audio.state!=='running')return;const o=audio.createOscillator(),g=audio.createGain();o.frequency.value=880;g.gain.setValueAtTime(.11,audio.currentTime);g.gain.exponentialRampToValueAtTime(.001,audio.currentTime+.15);o.connect(g);g.connect(audio.destination);o.start();o.stop(audio.currentTime+.15);}catch(e){}}
+function sendPending(){
+  if(!pending||waiting||!connected)return;
+  waiting=true; update();message('Saving…');
+  try{post('scan',pending);}catch(e){waiting=false;message('Connection lost. Reopen scanner and rescan.','error');update();return;}
+  clearTimeout(timer);timer=setTimeout(()=>{waiting=false;message('Save not confirmed. Retry the same scan before continuing.','error');update();},35000);
+}
+function accept(code,format='UNKNOWN',camera=false){
+  if(!connected)return;
+  if(camera&&pending){if(code===lastCode)lastSeen=Date.now();return;}
+  if(pending)return;
+  if(camera){const now=Date.now();if(code===lastCode&&now-lastSeen<1500){lastSeen=now;return;}lastCode=code;lastSeen=now;}
+  if(typeof code!=='string'||!code.trim()||code.length>512||/[\x00-\x1F\x7F]/.test(code)){message('Invalid barcode. Use 1–512 characters without line breaks.','error');return;}
+  pending={id:crypto.randomUUID(),code,format};el('last').textContent=code;el('detail').textContent='';sendPending();
+}
+window.addEventListener('message',event=>{
+  if(!valid||event.source!==window.opener||event.origin!==parent||!event.data||event.data.channel!==channel)return;
+  const m=event.data;
+  if(m.type==='ready'){if(!connected){connected=true;message('Ready. Start camera or enter a barcode.');update();}return;}
+  if(m.type!=='result'||!pending||m.id!==pending.id)return;
+  clearTimeout(timer);waiting=false;
+  if(m.error||!m.result){message(m.error||'Save not confirmed. Retry.','error');update();return;}
+  const r=m.result;
+  if(r.status!=='saved'&&r.status!=='duplicate'){message('Unexpected result. Retry.','error');update();return;}
+  if(r.status==='saved'){el('saved').textContent=++saved;message('Saved successfully','saved');beep();if(navigator.vibrate)navigator.vibrate(80);}
+  else{el('dupes').textContent=++dupes;message('Duplicate — no new row added','duplicate');}
+  el('detail').textContent=(r.time||'')+(r.row?' · Row '+r.row:'');pending=null;el('manualCode').value='';update();
+});
+if(valid){
+  const handshake=setInterval(()=>{if(connected){clearInterval(handshake);return;}try{post('hello');}catch(e){}},1000);post('hello');
+  setTimeout(()=>{if(!connected)message('Connection failed. Return to the Apps Script tab and open the scanner again.','error');},12000);
+}else{message('Not authorized or opened directly. Open the scanner from the Apps Script page.','error');}
+function init(){
+  if(scanner)return scanner;
+  if(typeof Html5Qrcode==='undefined')throw new Error('Barcode library unavailable. Check internet connection.');
+  const f=Html5QrcodeSupportedFormats;
+  return scanner=new Html5Qrcode('reader',{formatsToSupport:[f.QR_CODE,f.CODE_128,f.CODE_39,f.CODE_93,f.EAN_13,f.EAN_8,f.UPC_A,f.UPC_E,f.ITF,f.CODABAR],verbose:false});
+}
+function decoded(text,result){return [text,result&&result.result&&result.result.format&&result.result.format.formatName||'UNKNOWN'];}
+el('start').onclick=async()=>{
+  unlockAudio();changing=true;update();
+  try{await init().start({facingMode:'environment'},{fps:10,qrbox:(w,h)=>({width:Math.floor(w*.9),height:Math.floor(Math.min(h*.8,w*.75))})},(text,result)=>accept(...decoded(text,result),true),()=>{});running=true;message('Camera ready. Scan one barcode at a time.');}
+  catch(e){message('Camera could not start: '+String(e)+'. Allow camera permission or use Scan photo.','error');}
+  finally{changing=false;update();}
+};
+el('stop').onclick=async()=>{changing=true;update();try{await scanner.stop();running=false;scanner.clear();message(pending?'Scan pending — wait or retry.':'Camera stopped.');}catch(e){message(String(e),'error');}finally{changing=false;update();}};
+el('photo').onclick=()=>{unlockAudio();el('file').click();};
+el('file').onchange=async()=>{const file=el('file').files[0];if(!file||pending||running)return;changing=true;update();try{const r=await init().scanFileV2(file,true);accept(...decoded(r.decodedText,r));}catch(e){message('No readable barcode found. Try a clearer image.','error');}finally{changing=false;el('file').value='';update();}};
+el('manual').onsubmit=e=>{e.preventDefault();unlockAudio();accept(el('manualCode').value,'MANUAL');};
+el('retry').onclick=()=>{unlockAudio();sendPending();};
+window.addEventListener('pagehide',()=>{if(running&&scanner)scanner.stop().catch(()=>{});});
+update();
+</script></body></html>
